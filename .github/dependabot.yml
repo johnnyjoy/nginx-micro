@@ -1,0 +1,12 @@
+# Keeps the SHA-pinned GitHub Actions current (one grouped weekly PR).
+# The Alpine base digest is not covered (it is an ARG, which Dependabot does not
+# parse); refresh it by hand as described in the Dockerfile.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

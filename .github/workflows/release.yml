@@ -1,29 +1,57 @@
-name: Release (build & push on tag)
+name: Release (build, verify, sign & push on tag)
 
 on:
   push:
     tags:
-      - "v*.*.*"     # Only runs on version tags like v1.31.3
+      - "v*.*.*"     # Only runs on version tags like v1.31.8
+  # Re-run a release for an existing tag (e.g. after a registry outage) without
+  # moving the tag. Every step is idempotent: tags are simply rewritten.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)publish, e.g. v1.31.8"
+        required: true
 
 permissions:
   contents: read
-  packages: write
 
-# One platform per job, built in parallel on the closest-matching native runner
-# (amd64/386/ppc64le/s390x/riscv64 on x86, arm/arm64 on native ARM runners), each
-# pushed BY DIGEST. A final merge job assembles the multi-arch manifest lists.
-# This replaces the previous single-runner bake that emulated 7 arches serially.
+# Two runs for the same tag must never race on the rolling tags (latest, ssl…).
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  GHCR_REPO: ghcr.io/johnnyjoy/nginx-micro
+  HUB_REPO: tigersmile/nginx-micro
+  # Build-stage base is mirrored here (same digest) so no build pulls from Hub.
+  BASE_REPO: ghcr.io/johnnyjoy/nginx-micro-base
+
+# Flow: prepare (version checks, base mirror) -> build (one job per platform:
+# push by digest to GHCR, then pull those exact digests back and verify them)
+# -> merge (multi-arch manifests on GHCR, then Docker Hub, only if every platform
+# passed) -> sign (cosign + GitHub build provenance per variant) -> release.
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
     outputs:
-      version: ${{ steps.version.outputs.TAG }}
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
       matrix: ${{ steps.matrix.outputs.build }}
+      alpine: ${{ steps.base.outputs.image }}
+      epoch: ${{ steps.version.outputs.epoch }}
+      created: ${{ steps.version.outputs.created }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       # Per-platform target lists come from docker-bake.hcl (scripts/ci-matrix).
       - name: Build matrix
@@ -32,33 +60,80 @@ jobs:
           build="$(scripts/ci-matrix build)"
           echo "build=${build}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract version/tag
+      # The tag, the Dockerfile and the bake file must all name the same nginx
+      # version; otherwise the checksums pinned in the Dockerfile do not apply.
+      - name: Check version and set build metadata
         id: version
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG=${GITHUB_REF##*/}
-          echo "TAG=${TAG#v}" >> "$GITHUB_OUTPUT"
+          set -eu
+          version="${TAG#v}"
+          dockerfile="$(sed -n 's/^ARG NGINX_VERSION=//p' Dockerfile)"
+          bake="$(docker buildx bake --print 2>/dev/null | jq -r '.target["nginx-micro"].args.NGINX_VERSION')"
+          echo "tag ${TAG} -> ${version}; Dockerfile ${dockerfile}; bake ${bake}"
+          [ "$version" = "$dockerfile" ] && [ "$version" = "$bake" ] \
+            || { echo "::error::tag ${TAG} does not match NGINX_VERSION (Dockerfile ${dockerfile}, bake ${bake})"; exit 1; }
+          # Timestamps come from the commit, so rebuilding the same commit
+          # yields the same layer timestamps and labels.
+          epoch="$(git log -1 --format=%ct)"
+          {
+            echo "tag=${TAG}"
+            echo "version=${version}"
+            echo "epoch=${epoch}"
+            echo "created=$(date -u -d "@${epoch}" +%Y-%m-%dT%H:%M:%SZ)"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Copy the pinned alpine index to GHCR. imagetools copies it unchanged, so
+      # the digest (and therefore the pin) is identical; the check enforces it.
+      # This is the only Docker Hub read in the whole release.
+      - name: Mirror pinned Alpine base to GHCR
+        id: base
+        run: |
+          set -eu
+          src="$(sed -n 's/^ARG ALPINE_IMAGE=//p' Dockerfile)"
+          digest="${src##*@}"
+          dst="${BASE_REPO}:alpine-${digest#sha256:}"
+          if ! docker buildx imagetools inspect "${BASE_REPO}@${digest}" >/dev/null 2>&1; then
+            docker buildx imagetools create -t "$dst" "docker.io/library/${src}"
+          fi
+          got="$(docker buildx imagetools inspect "${BASE_REPO}@${digest}" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$got" = "$digest" ] || { echo "::error::mirror digest ${got} != pinned ${digest}"; exit 1; }
+          echo "image=${BASE_REPO}@${digest}" >> "$GITHUB_OUTPUT"
 
   build:
+    name: build+verify ${{ matrix.platform }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-qemu-action@v3
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          ref: ${{ needs.prepare.outputs.tag }}
 
+      - if: matrix.emulated
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Build jobs only ever hold a GHCR token; the Docker Hub token is used by
+      # the merge job alone.
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -66,35 +141,39 @@ jobs:
 
       - name: Build ${{ matrix.platform }} and push by digest
         id: bake
-        uses: docker/bake-action@v5
+        uses: docker/bake-action@4a9a8d494466d37134e2bfca2d3a8de8fb2681ad # v5.13.0
         env:
-          # Disable the default provenance/SBOM attestations so push-by-digest
-          # yields a single-platform image manifest (not an attestation index),
-          # which the merge step can combine cleanly. (buildx has no settable
-          # `*.provenance` bake key in this version.)
+          # No per-platform attestation manifests: push-by-digest must yield a
+          # plain image manifest the merge step can combine. Provenance is
+          # attached to the final multi-arch index in the sign job instead.
           BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
-          # Keep only digests in the bake metadata output. The provenance record
-          # embeds git/GitHub context (~2 MB in CI), far over the 128 KB limit
-          # for the single env var the digest-export step reads it from.
+          # Keep only digests in the bake metadata output (the provenance record
+          # is ~2 MB in CI, over the 128 KB limit for one env var).
           BUILDX_METADATA_PROVENANCE: disabled
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
         with:
           files: docker-bake.hcl
           targets: ${{ matrix.targets }}
           set: |
             *.platform=${{ matrix.platform }}
             *.args.NGINX_VERSION=${{ needs.prepare.outputs.version }}
+            *.args.ALPINE_IMAGE=${{ needs.prepare.outputs.alpine }}
+            *.args.VCS_REF=${{ needs.prepare.outputs.sha }}
+            *.args.BUILD_DATE=${{ needs.prepare.outputs.created }}
             *.tags=
-            *.output=type=image,"name=tigersmile/nginx-micro,ghcr.io/johnnyjoy/nginx-micro",push-by-digest=true,name-canonical=true,push=true
+            *.output=type=image,name=${{ env.GHCR_REPO }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
             *.cache-from=type=registry,ref=ghcr.io/johnnyjoy/nginx-micro-cache:${{ matrix.slug }}
             *.cache-to=type=registry,ref=ghcr.io/johnnyjoy/nginx-micro-cache:${{ matrix.slug }},mode=max
 
       - name: Export per-target digests
         env:
           # Passed via env, never interpolated into the script: the metadata
-          # embeds commit messages, so any quote in one broke (or injected into)
+          # embeds commit messages, so a quote in one breaks (or injects into)
           # the shell.
           METADATA: ${{ steps.bake.outputs.metadata }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
+          set -euo pipefail
           mkdir -p digests
           printf '%s' "$METADATA" > metadata.json
           echo "metadata: $(wc -c < metadata.json) bytes"
@@ -106,10 +185,32 @@ jobs:
             | while read -r target digest; do
                 echo "${digest}" > "digests/${target}"
               done
-          echo "Digests for ${{ matrix.platform }}:"; cat digests/* || true
+          echo "Digests for ${PLATFORM}:"; grep . digests/*
+
+      # Test the exact bytes that will ship: pull each pushed digest back from
+      # GHCR, give it the name verify-images expects, and run the checks.
+      - name: Verify pushed digests on ${{ matrix.platform }}
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          for f in digests/*; do
+            target="$(basename "$f")"
+            variant="${target#nginx-}"
+            # The versioned Hub-style tag, e.g. tigersmile/nginx-micro:1.31.8-ssl
+            name="$(docker buildx bake --print "$target" 2>/dev/null \
+              | jq -r --arg t "$target" '.target[$t].tags[0]')"
+            docker pull -q --platform "$PLATFORM" "${GHCR_REPO}@$(cat "$f")"
+            docker tag "${GHCR_REPO}@$(cat "$f")" "$name"
+            echo "::group::verify ${variant}"
+            ./scripts/verify-images --variant "$variant" --platform "$PLATFORM" \
+              --version "$VERSION" --prefix "$HUB_REPO"
+            echo "::endgroup::"
+          done
 
       - name: Upload digests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-${{ matrix.slug }}
           path: digests/*
@@ -119,39 +220,45 @@ jobs:
   merge:
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Add required reviewers to this environment (Settings -> Environments) to
+    # make publishing a manual approval step.
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      targets: ${{ steps.manifests.outputs.targets }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download all digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: digests
           pattern: digests-*
 
       - name: Create and push multi-arch manifests
-        env:
-          NGINX_VERSION: ${{ needs.prepare.outputs.version }}
+        id: manifests
         run: |
           set -euo pipefail
-          # Every platform image was pushed by digest to BOTH registries, so read
-          # the sources from GHCR: Docker Hub manifest reads count against the
-          # account's hourly pull limit (each release reads ~80), pushes do not.
-          SRC_REPO="ghcr.io/johnnyjoy/nginx-micro"
           # Registries return transient 5xx/429s; every create is idempotent.
           retry() {
             n=1
@@ -162,26 +269,146 @@ jobs:
               n=$((n + 1))
             done
           }
-          targets=$(docker buildx bake -f docker-bake.hcl --print 2>/dev/null | jq -r '.group.default.targets[]')
+          bake="$(docker buildx bake -f docker-bake.hcl --print 2>/dev/null)"
+          targets="$(jq -r '.group.default.targets[]' <<<"$bake")"
+
+          # Refuse to publish anything unless every platform of every variant
+          # built and passed verification.
           for target in $targets; do
-            # Collect this variant's digests from every platform that built it.
-            mapfile -t digs < <(cat "digests/"*"/${target}" 2>/dev/null | grep . | sort -u || true)
-            if [ "${#digs[@]}" -eq 0 ]; then
-              echo "::warning::no digests found for ${target}, skipping"
-              continue
-            fi
-            # Tags come straight from the bake file (single source of truth).
-            mapfile -t tag_args < <(docker buildx bake -f docker-bake.hcl "${target}" --print 2>/dev/null \
-              | jq -r ".target.\"${target}\".tags[] | \"-t\", .")
-            src_args=()
-            for d in "${digs[@]}"; do src_args+=("${SRC_REPO}@${d}"); done
-            echo "==> ${target}: ${#digs[@]} platforms -> $(printf '%s ' "${tag_args[@]}")"
-            retry docker buildx imagetools create "${tag_args[@]}" "${src_args[@]}"
+            want="$(jq -r --arg t "$target" '.target[$t].platforms | length' <<<"$bake")"
+            have="$(cat digests/*/"${target}" 2>/dev/null | grep -c . || true)"
+            [ "$have" = "$want" ] || { echo "::error::${target}: ${have} of ${want} platform digests"; exit 1; }
           done
 
-      - name: Inspect published manifests
+          for target in $targets; do
+            mapfile -t digs < <(cat digests/*/"${target}" | grep . | sort -u)
+            src_args=()
+            for d in "${digs[@]}"; do src_args+=("${GHCR_REPO}@${d}"); done
+            # Tags come straight from the bake file (single source of truth).
+            # GHCR first, then Docker Hub from the same sources, so a Hub outage
+            # leaves GHCR complete and a re-run only redoes Hub.
+            for registry in ghcr.io/ tigersmile/; do
+              mapfile -t tag_args < <(jq -r --arg t "$target" --arg r "$registry" \
+                '.target[$t].tags[] | select(startswith($r)) | "-t", .' <<<"$bake")
+              echo "==> ${target}: ${#digs[@]} platforms -> ${tag_args[*]}"
+              retry docker buildx imagetools create "${tag_args[@]}" "${src_args[@]}"
+            done
+          done
+          echo "targets=$(jq -c '.group.default.targets' <<<"$bake")" >> "$GITHUB_OUTPUT"
+
+      - name: Check published manifests
         env:
-          NGINX_VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          docker buildx imagetools inspect "tigersmile/nginx-micro:${NGINX_VERSION}" || true
-          docker buildx imagetools inspect "tigersmile/nginx-micro:${NGINX_VERSION}-ssl" || true
+          set -euo pipefail
+          bake="$(docker buildx bake -f docker-bake.hcl --print 2>/dev/null)"
+          for target in $(jq -r '.group.default.targets[]' <<<"$bake"); do
+            want="$(jq -r --arg t "$target" '.target[$t].platforms | length' <<<"$bake")"
+            for ref in $(jq -r --arg t "$target" --arg v ":${VERSION}" '.target[$t].tags[] | select(contains($v))' <<<"$bake"); do
+              have="$(docker buildx imagetools inspect --raw "$ref" | jq '[.manifests[] | select(.platform.os != "unknown")] | length')"
+              echo "${ref}: ${have}/${want} platforms"
+              [ "$have" = "$want" ] || { echo "::error::${ref} has ${have} platforms, expected ${want}"; exit 1; }
+            done
+          done
+
+  # Keyless cosign signature and a GitHub (SLSA) build-provenance attestation
+  # on every published multi-arch index, in both registries.
+  sign:
+    needs: [prepare, merge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.merge.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve index digest
+        id: digest
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ref="$(docker buildx bake --print "$TARGET" 2>/dev/null \
+            | jq -r --arg t "$TARGET" '.target[$t].tags[] | select(startswith("ghcr.io/"))' | head -1)"
+          digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "${TARGET}: ${digest}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign with cosign (keyless)
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          set -eu
+          cosign sign --yes "${GHCR_REPO}@${DIGEST}"
+          cosign sign --yes "docker.io/${HUB_REPO}@${DIGEST}"
+
+      - name: Attest build provenance (GHCR)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ env.GHCR_REPO }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest build provenance (Docker Hub)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: index.docker.io/${{ env.HUB_REPO }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    needs: [prepare, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      # Creates the GitHub Release if it does not exist yet; an existing
+      # (hand-written) release is left untouched.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; leaving it unchanged."
+            exit 0
+          fi
+          {
+            echo "Images: \`${HUB_REPO}:${VERSION}\` and \`${GHCR_REPO}:${VERSION}\` (plus -gzip, -ssi, -ssl, -ssl-unprivileged and -upx variants)."
+            echo
+            echo "Every image is signed with cosign and carries a GitHub build-provenance attestation. See the README section \"Verifying images\"."
+          } > notes.md
+          gh release create "$TAG" --verify-tag --title "nginx ${VERSION}" --notes-file notes.md --generate-notes

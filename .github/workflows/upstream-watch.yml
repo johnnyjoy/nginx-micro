@@ -17,7 +17,7 @@ jobs:
   watch:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compare pinned versions with upstream
         id: check
@@ -34,25 +34,34 @@ jobs:
           latest_nginx="$(curl -fsSL https://nginx.org/en/CHANGES \
             | sed -n 's/^Changes with nginx \([0-9.]*\).*/\1/p' | head -1)"
 
-          # OpenSSL: newest stable patch in the pinned major.minor series.
+          # OpenSSL: newest stable patch in the pinned major.minor series, plus
+          # the newest stable release overall (a new series is reported, never
+          # auto-suggested: moving series is a deliberate decision).
           series="${pinned_openssl%.*}"
-          latest_openssl="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
-              'https://api.github.com/repos/openssl/openssl/releases?per_page=50' \
-            | jq -r '.[].tag_name' \
+          openssl_tags="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              'https://api.github.com/repos/openssl/openssl/releases?per_page=100' \
+            | jq -r '.[] | select(.prerelease | not) | .tag_name')"
+          latest_openssl="$(printf '%s\n' "$openssl_tags" \
             | sed -n "s/^openssl-\(${series//./\\.}\.[0-9]*\)$/\1/p" | sort -V | tail -1)"
+          newest_openssl="$(printf '%s\n' "$openssl_tags" \
+            | sed -n 's/^openssl-\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)"
 
           # A failed lookup must not look like "up to date".
           [ -n "$latest_nginx" ] || { echo "ERROR: could not determine latest nginx" >&2; exit 1; }
           [ -n "$latest_openssl" ] || { echo "ERROR: could not determine latest OpenSSL ${series}.x" >&2; exit 1; }
 
           echo "nginx:   pinned ${pinned_nginx}, latest ${latest_nginx}"
-          echo "openssl: pinned ${pinned_openssl}, latest ${latest_openssl}"
+          echo "openssl: pinned ${pinned_openssl}, latest ${latest_openssl} (newest overall ${newest_openssl:-?})"
 
           verify() { # name url fingerprints keyfiles...
             name="$1"; url="$2"; fprs="$3"; shift 3
             dir="$(mktemp -d)"
-            curl -fsSL -o "$dir/t.tar.gz" "$url"
-            curl -fsSL -o "$dir/t.tar.gz.asc" "$url.asc"
+            # nginx.org can list a release before its signed asset is uploaded;
+            # report that plainly instead of as a signature failure.
+            if ! curl -fsSL -o "$dir/t.tar.gz" "$url" || ! curl -fsSL -o "$dir/t.tar.gz.asc" "$url.asc"; then
+              echo "- **${name}**: release listed, but the signed tarball is not published yet (${url}). Will retry tomorrow."
+              return 0
+            fi
             export GNUPGHOME="$(mktemp -d)"
             gpg --batch --quiet --import "$@"
             signer="$(gpg --batch --status-fd 1 --verify "$dir/t.tar.gz.asc" "$dir/t.tar.gz" 2>/dev/null \
@@ -68,13 +77,21 @@ jobs:
           if [ "$latest_nginx" != "$pinned_nginx" ]; then
             report="${report}$(verify "nginx ${latest_nginx}" \
               "https://github.com/nginx/nginx/releases/download/release-${latest_nginx}/nginx-${latest_nginx}.tar.gz" \
-              "$nginx_fprs" keys/nginx_signing.key keys/arut.key keys/pluknet.key keys/sb.key keys/thresh.key)
+              "$nginx_fprs" keys/nginx_signing.key keys/arut.key keys/pluknet.key keys/thresh.key)
           "
           fi
           if [ "$latest_openssl" != "$pinned_openssl" ]; then
             report="${report}$(verify "OpenSSL ${latest_openssl}" \
               "https://github.com/openssl/openssl/releases/download/openssl-${latest_openssl}/openssl-${latest_openssl}.tar.gz" \
               "$openssl_fpr" keys/openssl.key)
+          "
+          fi
+
+          series_note=""
+          if [ -n "$newest_openssl" ] && [ "${newest_openssl%.*}" != "$series" ] \
+             && [ "$(printf '%s\n%s\n' "$series" "${newest_openssl%.*}" | sort -V | tail -1)" != "$series" ]; then
+            series_note="- **OpenSSL ${newest_openssl}** is out (newer series than the pinned ${series}.x). Check the ${series}.x support window before moving."
+            report="${report}${series_note}
           "
           fi
 
