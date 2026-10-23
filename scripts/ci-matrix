@@ -7,7 +7,10 @@
 #   ci-matrix verify   one entry per (platform, variant)
 #
 # The runner mapping is the only thing defined here: ARM platforms run on the
-# native ARM runner, everything else on x86 (QEMU where non-native).
+# native ARM runner, everything else on x86. "emulated" is false where the
+# runner executes the platform natively (amd64 and 386 on x86, arm64 on ARM), so
+# those jobs skip QEMU setup. 32-bit ARM stays emulated: not every ARM64 runner
+# CPU can execute AArch32 code.
 set -eu
 
 mode="${1:-}"
@@ -21,14 +24,18 @@ ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 docker buildx bake -f "$ROOT/docker-bake.hcl" --print 2>/dev/null | jq -c --arg mode "$mode" '
     def runner: if startswith("linux/arm") then "ubuntu-24.04-arm" else "ubuntu-latest" end;
     def slug: gsub("/"; "-");
+    def emulated: (. == "linux/amd64" or . == "linux/386" or . == "linux/arm64") | not;
     . as $b
     | [ $b.group.default.targets[] as $t | $b.target[$t].platforms[] | {t: $t, p: .} ] as $pairs
     | if $mode == "build" then
         {include: ($pairs | group_by(.p) | map({
             platform: .[0].p, runner: (.[0].p | runner), slug: (.[0].p | slug),
-            targets: (map(.t) | join(","))}))}
+            emulated: (.[0].p | emulated),
+            targets: (map(.t) | join(",")),
+            variants: (map(.t | sub("^nginx-"; "")) | join(" "))}))}
       else
         {include: ($pairs | map({
             platform: .p, runner: (.p | runner), slug: (.p | slug),
+            emulated: (.p | emulated),
             variant: (.t | sub("^nginx-"; ""))}))}
       end'
