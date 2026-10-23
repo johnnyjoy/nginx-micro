@@ -14,20 +14,27 @@ malicious tarball and a matching key.
 
 ### nginx — `NGINX_GPG_FINGERPRINTS` (any of these is accepted)
 
-| File                | Owner                                     | Primary key fingerprint                    |
-| ------------------- | ----------------------------------------- | ------------------------------------------ |
-| `arut.key`          | Roman Arutyunyan                          | `43387825DDB1BB97EC36BA5D007C8D7C15D87369` |
-| `nginx_signing.key` | nginx signing key <signing-key@nginx.com> | `8540A6F18833A80E9C1653A42FD21310B49F6B46` |
-| `pluknet.key`       | Sergey Kandaurov                          | `D6786CE303D9A9022998DC6CC8464D549AF75C0A` |
-| `sb.key`            | Sergey Budnevitch                         | `7338973069ED3F443F4D37DFA64FD5B17ADB39A8` |
-| `thresh.key`        | Konstantin Pavlov                         | `13C82A63B603576156E30A4EA0EA981B66B0D967` |
+| File                | Owner                                     | Primary key fingerprint                    | Expires    |
+| ------------------- | ----------------------------------------- | ------------------------------------------ | ---------- |
+| `arut.key`          | Roman Arutyunyan                          | `43387825DDB1BB97EC36BA5D007C8D7C15D87369` | never      |
+| `nginx_signing.key` | nginx signing key <signing-key@nginx.com> | `8540A6F18833A80E9C1653A42FD21310B49F6B46` | never      |
+| `pluknet.key`       | Sergey Kandaurov                          | `D6786CE303D9A9022998DC6CC8464D549AF75C0A` | never      |
+| `thresh.key`        | Konstantin Pavlov                         | `13C82A63B603576156E30A4EA0EA981B66B0D967` | 2027-05-17 |
+
+`sb.key` (Sergey Budnevitch, `7338973069ED3F443F4D37DFA64FD5B17ADB39A8`) expired
+on 2016-08-10. It is kept for history only and is **not** accepted by the build.
 
 ### OpenSSL — `OPENSSL_GPG_FINGERPRINT`
 
-| File          | Owner                            | Primary key fingerprint                    |
-| ------------- | -------------------------------- | ------------------------------------------ |
-| `openssl.key` | OpenSSL <openssl@openssl.org>    | `B146647E45A7B33947AB226B2A2C87D161692D40` |
-| `openssl-legacy.key` | OpenSSL (retired; releases ≤ 4.0.2) | `BA5473A2B0587B07FB27CF2D216094DFD0CB81EF` |
+| File          | Owner                            | Primary key fingerprint                    | Expires    |
+| ------------- | -------------------------------- | ------------------------------------------ | ---------- |
+| `openssl.key` | OpenSSL <openssl@openssl.org>    | `B146647E45A7B33947AB226B2A2C87D161692D40` | 2031-05-26 |
+| `openssl-legacy.key` | OpenSSL (retired; releases ≤ 4.0.2) | `BA5473A2B0587B07FB27CF2D216094DFD0CB81EF` | expired 2026-06-14 |
+
+Expiry dates are read from the vendored files (`gpg --show-keys`). A key that
+expires must be refreshed from the sources below and re-checked against a
+second source (nginx.org over HTTPS and keys.openpgp.org, or OpenSSL's
+`doc/fingerprints.txt`) before the build will trust a newer signature.
 
 ## How these were obtained
 

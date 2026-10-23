@@ -25,7 +25,7 @@ usage: verify-images [options]
   --variant TAG     verify one variant only (micro, gzip, ssl, …)
   --platform PLAT   run images for PLAT (e.g. linux/arm64); non-native
                     platforms need QEMU binfmt and get longer start timeouts
-  --no-read-only    skip read-only unprivileged tentpole
+  --no-read-only    skip the read-only rootfs checks
   -h, --help        show this help
 EOF
 }
@@ -347,6 +347,80 @@ run_unpriv_readonly() {
     pass "$tag read-only"
 }
 
+# The bundled config (no mounted nginx.conf), on a read-only rootfs with only a
+# tmpfs /tmp: proves every variant keeps all runtime-writable state under /tmp,
+# and checks the hardening defaults (health probe, no version leak, dotfiles,
+# unknown PHP scripts never reach PHP-FPM).
+run_defaults_readonly() {
+    tag="$1"
+    img="$(image_for "$tag")"
+    port="$(port_for "$tag")"
+    name="nm-verify-defaults-${tag}"
+
+    echo "==> verify $tag (bundled config, read-only rootfs)"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    # The bundled config resolves php-fpm at startup; point it at loopback.
+    drun -d --name "$name" \
+        --read-only \
+        --tmpfs /tmp:rw,mode=1777 \
+        --add-host php-fpm:127.0.0.1 \
+        -v "$WWW_DIR:/www:ro" \
+        "$img" >/dev/null
+    trap 'docker rm -f "$name" >/dev/null 2>&1 || true' INT TERM
+
+    ip="$(container_ip "$name")"
+    [ -n "$ip" ] || fail "$tag defaults: container has no IP"
+    base="http://${ip}:${port}"
+    wait_http "$base/healthz" || { docker logs "$name" >&2; fail "$tag defaults: /healthz did not respond"; }
+    [ "$(curl -sf "$base/healthz")" = "ok" ] || fail "$tag defaults: /healthz body"
+    assert_verify_body "$base/" 0
+    server="$(curl -sI "$base/" | tr -d '\r' | sed -n 's/^[Ss]erver: //p')"
+    [ "$server" = "nginx" ] || fail "$tag defaults: Server header leaks a version ($server)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' "$base/.env")"
+    [ "$code" = "404" ] || fail "$tag defaults: /.env returned $code, expected 404"
+    code="$(curl -s -o /dev/null -w '%{http_code}' "$base/missing.php")"
+    [ "$code" = "404" ] || fail "$tag defaults: /missing.php returned $code, expected 404"
+
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    trap - INT TERM
+    pass "$tag defaults read-only"
+}
+
+# SSL.md's example config must match the tested copy and boot on the -ssl tags.
+run_ssl_example() {
+    tag="$1"
+    img="$(image_for "$tag")"
+    conf="$CONF_DIR/ssl-example.conf"
+    name="nm-verify-sslex-${tag}"
+
+    echo "==> verify $tag (SSL.md example config)"
+    doc="$(awk '/^## 2\./{f=1} f&&/^```nginx/{p=1;next} p&&/^```/{exit} p' "$ROOT/SSL.md")"
+    tested="$(sed '1,2d' "$conf")"
+    [ "$doc" = "$tested" ] || fail "SSL.md example differs from $conf"
+
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    drun -d --name "$name" \
+        --read-only --tmpfs /tmp \
+        -v "$conf:/conf/nginx.conf:ro" \
+        -v "$CERT_DIR/nginx.crt:/conf/nginx.crt:ro" \
+        -v "$CERT_DIR/nginx.key:/conf/nginx.key:ro" \
+        -v "$WWW_DIR:/www:ro" \
+        "$img" >/dev/null
+    trap 'docker rm -f "$name" >/dev/null 2>&1 || true' INT TERM
+    ip="$(container_ip "$name")"
+    [ -n "$ip" ] || fail "$tag example: container has no IP"
+    wait_https "https://${ip}:443/" || { docker logs "$name" >&2; fail "$tag example: HTTPS did not respond"; }
+    assert_verify_body "https://${ip}:443/" 1
+    curl -skI --http2 "https://${ip}:443/" | grep -q '^HTTP/2' || fail "$tag example: HTTP/2 not negotiated"
+    curl -skI "https://${ip}:443/" | grep -qi '^alt-svc: h3=' || fail "$tag example: Alt-Svc header missing"
+    if curl -sk --tls-max 1.1 -o /dev/null "https://${ip}:443/" 2>/dev/null; then
+        fail "$tag example: TLS 1.1 was accepted"
+    fi
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    trap - INT TERM
+    pass "$tag SSL.md example"
+}
+
 ALL_VARIANTS="micro micro-upx gzip gzip-upx ssi ssi-upx ssl ssl-upx ssl-unprivileged ssl-unprivileged-upx"
 
 if [ -n "$VARIANT" ]; then
@@ -361,6 +435,10 @@ fi
 
 for tag in $RUN_VARIANTS; do
     run_variant "$tag"
+    [ "$READ_ONLY_UNPRIV" = "1" ] && run_defaults_readonly "$tag"
+    case "$tag" in
+        ssl|ssl-upx) run_ssl_example "$tag" ;;
+    esac
 done
 
 if [ -z "$VARIANT" ] || [ "$VARIANT" = "ssl-unprivileged" ]; then

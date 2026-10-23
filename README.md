@@ -69,16 +69,17 @@ Compared to official `nginx:1.31.8`, the UPX image is **up to 136× smaller** (a
 
 ## Quick start
 
-The bundled default config includes a PHP-FPM upstream. For **static files only**, mount a minimal config (below). Image reference: `tigersmile/nginx-micro` on Docker Hub.
+The bundled default config includes a PHP-FPM upstream and resolves the `php-fpm` host at startup, so it needs a `php-fpm` service on the network. For **static files only**, mount a minimal config (below). Configs that run the master as root need `user nginx;`: the image has no `nobody` user. Image reference: `tigersmile/nginx-micro` on Docker Hub.
 
 ### Static HTTP
 
 Save as `nginx-static.conf`:
 
 ```nginx
+user nginx;
 worker_processes 1;
-error_log /dev/stdout;
-pid /nginx.pid;
+error_log /dev/stderr;
+pid /tmp/nginx.pid;
 events { worker_connections 1024; }
 http {
     access_log /dev/stdout;
@@ -141,9 +142,9 @@ docker run --rm \
 
 Add `listen 8443 ssl` and certificate paths for HTTPS on 8443 (see [SSL.md](./SSL.md)); map host 443 to 8443.
 
-### Rootless + read-only root filesystem
+### Read-only root filesystem (any tag)
 
-Proven layout: writable `/tmp` via tmpfs with mode `1777` so UID 101 can write pid and temp files.
+Every image keeps its pid file, lock file and temp files under `/tmp`, so a tmpfs there is all a read-only root needs. Mode `1777` lets both root-started and UID 101 processes write to it. CI runs every tag this way.
 
 ```sh
 docker run --rm \
@@ -208,23 +209,26 @@ After building or pulling images, run runtime checks locally:
 ./scripts/verify-images --help
 ```
 
-On each check-in, CI compiles every variant on eight platforms, then runs `verify-images` per variant on `linux/amd64`. Current tentpoles include: config syntax, process start, HTTP (or HTTPS for `-ssl` tags), gzip and SSI where applicable, unprivileged UID 101, and read-only unprivileged with tmpfs.
+CI builds every variant on all eight platforms and runs `verify-images` against each one on its own platform (natively or under QEMU). Checks include config syntax, process start, HTTP/HTTPS responses, gzip, SSI, reverse proxy with upstream keepalive, the UID 101 user, and, for every tag, the bundled config on a read-only rootfs (`/healthz`, no version in the `Server` header, dotfiles and unknown `.php` paths return 404). On `-ssl` tags it also boots the [SSL.md](./SSL.md) example and checks HTTP/2, the HTTP/3 `Alt-Svc` header and that TLS 1.1 is refused.
 
-Not yet covered by automated runtime tests: HTTP/2 and HTTP/3 negotiation, FastCGI with a live php-fpm, image size ratios, and per-platform runtime beyond amd64. Those modules are compiled into `-ssl` tags; see [SSL.md](./SSL.md) for manual HTTPS testing.
+Releases verify the exact digests they pushed before any tag is published.
+
+Not covered by automated tests: an HTTP/3 (QUIC) request end to end, and FastCGI with a live php-fpm.
 
 ---
 
 ## Default bundled `nginx.conf`
 
-Privileged tags ship [conf/nginx.conf](./conf/nginx.conf): master starts as root (container default), workers run as `nginx` (UID 101), pid at `/nginx.pid`. Unprivileged tags ship [conf-unprivileged/nginx.conf](./conf-unprivileged/nginx.conf) with pid and temp paths under `/tmp`.
+Privileged tags ship [conf/nginx.conf](./conf/nginx.conf): the master starts as root (container default) and workers run as `nginx` (UID 101). Unprivileged tags ship [conf-unprivileged/nginx.conf](./conf-unprivileged/nginx.conf), which runs everything as UID 101 on port 8080. Both:
 
-```nginx
-user  nginx;
-worker_processes  1;
-error_log  /dev/stdout;
-pid        /nginx.pid;
-# … see conf/nginx.conf for the full file (static root, PHP-FPM location, stdout logs)
-```
+- keep the pid and temp files in `/tmp`
+- log access to stdout and errors to stderr
+- turn off `server_tokens`, use short client timeouts, and allow 1 MB request bodies
+- answer `GET /healthz` with `ok` (no access log entry), for liveness/readiness probes
+- return 404 for dotfiles such as `/.git` or `/.env` (ACME `/.well-known/` is allowed)
+- pass only existing `.php` scripts to `php-fpm:9000`
+- run one worker (`worker_processes 1`); raise it for TLS-heavy traffic
+- give in-flight requests up to 10 s to finish on `docker stop` (SIGQUIT); keep Docker's `--stop-timeout` / Kubernetes' `terminationGracePeriodSeconds` above that
 
 Mount your own file at `/conf/nginx.conf` to replace it entirely.
 
@@ -240,7 +244,7 @@ Mount your own file at `/conf/nginx.conf` to replace it entirely.
 | HTTP only by default | Well suited behind Traefik, Caddy, cloud load balancers, etc. |
 | `-ssl` tags | TLS termination inside the container when you mount certs and config |
 | autoindex | Not included |
-| Multi-arch | Built via `docker-bake.hcl`; runtime verify currently amd64-only |
+| Multi-arch | Built via `docker-bake.hcl`; runtime-verified on every platform |
 
 ---
 
@@ -250,12 +254,44 @@ Mount your own file at `/conf/nginx.conf` to replace it entirely.
 - **`-ssl-unprivileged` tags:** entire tree runs as UID 101; use high ports and `/tmp` for writable paths.
 - **Reduced attack surface:** no shell or interpreter in the image; static binary only. Mount read-only configs and content where possible.
 
+### Kubernetes Pod Security Standards
+
+| Tags | `baseline` | `restricted` |
+| ---- | :--------: | :----------: |
+| `-ssl-unprivileged`, `-ssl-unprivileged-upx` | ✅ | ✅ (`runAsNonRoot`, drop `ALL`, read-only rootfs with an `emptyDir` on `/tmp`) |
+| all other tags | ✅ | ❌ (the master starts as root and needs `NET_BIND_SERVICE`, `SETUID`, `SETGID`) |
+
+### UPX trade-offs
+
+The `-upx` tags trade a little runtime cost for size:
+
+- Each nginx process unpacks its own copy of the binary in memory, so pages are not shared between the master and workers (roughly the binary size, 1.3–6.6 MB, per process).
+- The unpacker needs memory that is written and then executed. SELinux `execmem` denials or hardened runtimes that enforce W^X can block it.
+- Some antivirus and image scanners flag packed binaries, or cannot identify the nginx version inside them.
+
+If any of these matter, use the plain tags; they are the same build without compression.
+
+### Verifying images
+
+Starting with the first release after 1.31.8, every published image is signed with [cosign](https://github.com/sigstore/cosign) (keyless, through GitHub Actions OIDC) and carries a GitHub build-provenance attestation tying it to this repository and commit:
+
+```sh
+cosign verify tigersmile/nginx-micro:1.31.8 \
+  --certificate-identity-regexp '^https://github.com/johnnyjoy/nginx-micro/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+gh attestation verify oci://ghcr.io/johnnyjoy/nginx-micro:1.31.8 --repo johnnyjoy/nginx-micro
+```
+
+The source tarballs themselves are SHA-256 pinned and GPG-verified against the keys in [keys/](./keys/README.md) during the build.
+
 ---
 
 ## Build locally
 
 ```sh
-./build_all                          # tags nginx-micro:* on this machine
+./build_all                          # all variants for this machine's platform, tagged nginx-micro:*
+./build_all nginx-ssl                # just one bake target
 docker buildx bake                 # multi-arch per docker-bake.hcl
 ./scripts/verify-images              # after images exist
 ```

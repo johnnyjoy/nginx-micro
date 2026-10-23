@@ -22,28 +22,44 @@ This creates two files:
 
 ---
 
-## 2. Minimal SSL nginx.conf Example
+## 2. A hardened SSL nginx.conf
 
-Create a file named `nginx.conf` with:
+Create a file named `nginx.conf` with the following. It enables TLS 1.2/1.3 only, HTTP/2 and HTTP/3 (QUIC). CI boots this exact config on every `-ssl` tag (`tests/verify/conf/ssl-example.conf`).
 
 ```nginx
-worker_processes  1;
-error_log  /dev/stdout;
+user  nginx;
+worker_processes  auto;
+error_log  /dev/stderr;
 pid        /tmp/nginx.pid;
 
 events { worker_connections  1024; }
 
 http {
-    access_log /dev/stdout;
+    include       mime.types;
+    default_type  application/octet-stream;
+    access_log    /dev/stdout;
+    server_tokens off;
 
     server {
         listen 443 ssl;
+        listen 443 quic reuseport;
+        http2  on;
         server_name _;
 
         ssl_certificate     /conf/nginx.crt;
         ssl_certificate_key /conf/nginx.key;
 
-        root /www;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_session_cache   shared:SSL:1m;
+        ssl_session_timeout 1d;
+        ssl_session_tickets off;
+
+        # Tell browsers HTTP/3 is available (use the port clients connect to).
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+        # With a real certificate, also enable HSTS:
+        # add_header Strict-Transport-Security "max-age=63072000" always;
+
+        root  /www;
         index index.html;
 
         location / {
@@ -53,6 +69,8 @@ http {
 }
 ```
 
+For the `-ssl-unprivileged` tags, remove the `user` line and change both `listen 443` lines (and the `Alt-Svc` port) to `8443`: a non-root process cannot switch users or bind ports below 1024.
+
 ---
 
 ## 3. Run nginx-micro with SSL
@@ -60,7 +78,7 @@ http {
 Make sure you have at least one file in your `./www` directory (e.g., `index.html`).
 
 ```sh
-docker run --rm -p 8443:443 \
+docker run --rm -p 8443:443 -p 8443:443/udp \
   -v $(pwd)/nginx.conf:/conf/nginx.conf:ro \
   -v $(pwd)/nginx.crt:/conf/nginx.crt:ro \
   -v $(pwd)/nginx.key:/conf/nginx.key:ro \
@@ -68,7 +86,7 @@ docker run --rm -p 8443:443 \
   tigersmile/nginx-micro:1.31.8-ssl-upx
 ```
 
-* The container listens on port 443 (exposed as 8443 on your host)
+* The container listens on 443/tcp and 443/udp (HTTP/3), published as 8443 on your host. To test HTTP/3 through a different host port, set the `Alt-Svc` port to the host port.
 * All configs and certs are mounted read-only
 
 ---
@@ -92,9 +110,8 @@ curl -k https://localhost:8443
 
 ## 5. Troubleshooting
 
-* **Error about missing `/tmp/nginx.pid` or `/tmp/client_body_temp`?**
-  Your build should have `--pid-path=/tmp/nginx.pid` and `--prefix=/tmp` in `./configure`.
-  See [nginx-micro README](./README.md) for details.
+* **`open() "/tmp/nginx.pid" failed` or `/tmp/client_body` errors?**
+  Every image keeps its pid file and temp files under `/tmp`. With `--read-only`, add `--tmpfs /tmp`. If you mount your own volume on `/tmp`, it must be writable by the nginx user (uid 101).
 
 * **"user" directive warning?**
   Ignore unless you’re running as root.
