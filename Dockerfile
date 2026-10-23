@@ -14,8 +14,8 @@ ARG OPENSSL_VERSION=4.0.3
 #   docker buildx imagetools inspect alpine:edge   # use the top-level Digest
 ARG ALPINE_IMAGE=alpine:edge@sha256:020dfcbaaf4cc1078bf2d9c7ba31a8466e334061dcd2f248001d68f79e52c000
 
-ARG CFLAGS="-flto=auto -fmerge-all-constants -fno-unwind-tables -fuse-linker-plugin -Os -ffunction-sections -fdata-sections -fno-ident -fno-asynchronous-unwind-tables -fstack-protector-strong -fPIE -Wno-cast-function-type -Wno-implicit-function-declaration"
-ARG LDFLAGS="-flto=auto -fuse-linker-plugin -static-pie -s -Wl,--gc-sections -Wl,-z,relro -Wl,-z,now -Wl,--build-id=none"
+ARG CFLAGS="-flto=auto -fmerge-all-constants -fno-unwind-tables -fuse-linker-plugin -Os -ffunction-sections -fdata-sections -fno-ident -fno-asynchronous-unwind-tables -fstack-protector-strong -fPIE -Wno-cast-function-type"
+ARG LDFLAGS="-flto=auto -fuse-linker-plugin -static-pie -s -Wl,--gc-sections -Wl,-z,relro -Wl,-z,now -Wl,--build-id=none -Wl,--no-eh-frame-hdr"
 
 ################################################################################
 # FETCH: download/verify nginx and openssl
@@ -60,7 +60,7 @@ WORKDIR /build
 
 # Pinned PRIMARY fingerprints of the accepted nginx release signers (keys are
 # vendored in keys/ and reviewed in git; see keys/README.md for provenance).
-ARG NGINX_GPG_FINGERPRINTS="43387825DDB1BB97EC36BA5D007C8D7C15D87369 8540A6F18833A80E9C1653A42FD21310B49F6B46 D6786CE303D9A9022998DC6CC8464D549AF75C0A 7338973069ED3F443F4D37DFA64FD5B17ADB39A8 13C82A63B603576156E30A4EA0EA981B66B0D967"
+ARG NGINX_GPG_FINGERPRINTS="43387825DDB1BB97EC36BA5D007C8D7C15D87369 8540A6F18833A80E9C1653A42FD21310B49F6B46 D6786CE303D9A9022998DC6CC8464D549AF75C0A 13C82A63B603576156E30A4EA0EA981B66B0D967"
 
 # Pinned tarball SHA-256 for byte-for-byte reproducibility. MUST be updated
 # whenever NGINX_VERSION changes: download the signed release asset, verify its
@@ -79,7 +79,7 @@ RUN set -eux; \
         echo "${NGINX_CHECKSUM}  nginx.tar.gz" | sha256sum -c -; \
     fi; \
     export GNUPGHOME="$(mktemp -d)"; \
-    gpg --batch --import /tmp/keys/nginx_signing.key /tmp/keys/arut.key /tmp/keys/pluknet.key /tmp/keys/sb.key /tmp/keys/thresh.key; \
+    gpg --batch --import /tmp/keys/nginx_signing.key /tmp/keys/arut.key /tmp/keys/pluknet.key /tmp/keys/thresh.key; \
     gpg --batch --status-fd 1 --verify nginx.tar.gz.asc nginx.tar.gz > /tmp/gpg.status; \
     sig_primary="$(awk '/^\[GNUPG:\] VALIDSIG/ { print $NF }' /tmp/gpg.status)"; \
     echo "nginx tarball signed by primary key: ${sig_primary:-<none>}"; \
@@ -100,9 +100,11 @@ ARG OPENSSL_VERSION
 ARG CFLAGS
 ARG LDFLAGS
 
-RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/testing" >> /etc/apk/repositories && \
-    apk add --no-cache gcc musl-dev linux-headers make binutils wget gnupg \
-      pcre2-dev pcre2-static zlib-dev zlib-static perl
+# Everything here comes from Alpine main/community; musl, zlib and PCRE2 end up
+# statically linked into nginx, so their exact versions go into the build log.
+RUN apk add --no-cache gcc musl-dev linux-headers make binutils \
+      pcre2-dev pcre2-static zlib-dev zlib-static perl && \
+    apk info -v 2>/dev/null | grep -E '^(musl|zlib|pcre2|gcc|binutils)-[0-9]' | sort
 
 COPY --from=fetch /build /build
 
@@ -192,6 +194,23 @@ RUN EXTRA_CONF=""; \
         no-legacy \
         no-autoload-config \
         no-ui-console \
+        no-tls1 \
+        no-tls1-method \
+        no-tls1_1 \
+        no-tls1_1-method \
+        no-dsa \
+        no-scrypt \
+        no-siphash \
+        no-ocb \
+        no-siv \
+        no-rfc3779 \
+        no-ssl-trace \
+        no-uplink \
+        no-http \
+        no-padlockeng \
+        no-afalgeng \
+        no-gost \
+        no-sm2-precomp \
         --with-rand-seed=devrandom && \
     make -j"$(nproc)" && \
     make install_sw
@@ -207,8 +226,13 @@ WORKDIR /build/nginx
 
 RUN ./configure \
     --sbin-path=/nginx \
-    --pid-path="/nginx.pid" \
-    --lock-path="/nginx.lock" \
+    --pid-path="/tmp/nginx.pid" \
+    --lock-path="/tmp/nginx.lock" \
+    --http-client-body-temp-path=/tmp/client_body \
+    --http-proxy-temp-path=/tmp/proxy \
+    --http-fastcgi-temp-path=/tmp/fastcgi \
+    --http-uwsgi-temp-path=/tmp/uwsgi \
+    --http-scgi-temp-path=/tmp/scgi \
     --error-log-path="/dev/stdout" \
     --http-log-path="/dev/stdout" \
     --conf-path=/conf/nginx.conf \
@@ -244,7 +268,8 @@ RUN ./configure \
     --without-http_upstream_least_conn_module \
     --without-http_upstream_random_module \
     --without-http_upstream_keepalive_module \
-    --without-http_upstream_zone_module && \
+    --without-http_upstream_zone_module \
+    --without-http-cache && \
     make -j"$(nproc)" && \
     cp objs/nginx /nginx && \
     strip --strip-all /nginx
@@ -260,8 +285,13 @@ WORKDIR /build/nginx
 
 RUN ./configure \
     --sbin-path=/nginx \
-    --pid-path="/nginx.pid" \
-    --lock-path="/nginx.lock" \
+    --pid-path="/tmp/nginx.pid" \
+    --lock-path="/tmp/nginx.lock" \
+    --http-client-body-temp-path=/tmp/client_body \
+    --http-proxy-temp-path=/tmp/proxy \
+    --http-fastcgi-temp-path=/tmp/fastcgi \
+    --http-uwsgi-temp-path=/tmp/uwsgi \
+    --http-scgi-temp-path=/tmp/scgi \
     --error-log-path="/dev/stdout" \
     --http-log-path="/dev/stdout" \
     --conf-path=/conf/nginx.conf \
@@ -298,7 +328,8 @@ RUN ./configure \
     --without-http_upstream_least_conn_module \
     --without-http_upstream_random_module \
     --without-http_upstream_keepalive_module \
-    --without-http_upstream_zone_module && \
+    --without-http_upstream_zone_module \
+    --without-http-cache && \
     make -j"$(nproc)" && \
     cp objs/nginx /nginx && \
     strip --strip-all /nginx
@@ -314,8 +345,13 @@ WORKDIR /build/nginx
 
 RUN ./configure \
     --sbin-path=/nginx \
-    --pid-path="/nginx.pid" \
-    --lock-path="/nginx.lock" \
+    --pid-path="/tmp/nginx.pid" \
+    --lock-path="/tmp/nginx.lock" \
+    --http-client-body-temp-path=/tmp/client_body \
+    --http-proxy-temp-path=/tmp/proxy \
+    --http-fastcgi-temp-path=/tmp/fastcgi \
+    --http-uwsgi-temp-path=/tmp/uwsgi \
+    --http-scgi-temp-path=/tmp/scgi \
     --error-log-path="/dev/stdout" \
     --http-log-path="/dev/stdout" \
     --conf-path=/conf/nginx.conf \
@@ -351,7 +387,8 @@ RUN ./configure \
     --without-http_upstream_least_conn_module \
     --without-http_upstream_random_module \
     --without-http_upstream_keepalive_module \
-    --without-http_upstream_zone_module && \
+    --without-http_upstream_zone_module \
+    --without-http-cache && \
     make -j"$(nproc)" && \
     cp objs/nginx /nginx && \
     strip --strip-all /nginx
@@ -367,8 +404,13 @@ WORKDIR /build/nginx
 
 RUN ./configure \
     --sbin-path=/nginx \
-    --pid-path="/nginx.pid" \
-    --lock-path="/nginx.lock" \
+    --pid-path="/tmp/nginx.pid" \
+    --lock-path="/tmp/nginx.lock" \
+    --http-client-body-temp-path=/tmp/client_body \
+    --http-proxy-temp-path=/tmp/proxy \
+    --http-fastcgi-temp-path=/tmp/fastcgi \
+    --http-uwsgi-temp-path=/tmp/uwsgi \
+    --http-scgi-temp-path=/tmp/scgi \
     --error-log-path="/dev/stdout" \
     --http-log-path="/dev/stdout" \
     --conf-path=/conf/nginx.conf \
@@ -431,12 +473,15 @@ FROM build-ssl AS upx-ssl
 RUN apk add --no-cache upx && upx --best --lzma /nginx -o /nginx-upx
 
 ################################################################################
-# SKELETON: a writable /tmp owned by uid 101 for the unprivileged variants.
-# scratch has no shell/mkdir at runtime, so the directory must be pre-created
-# here and COPY --chown'd into the final image.
+# SKELETON: /tmp holds every runtime-writable path (pid, lock, temp files).
+# scratch has no shell/mkdir at runtime, so the directory is pre-created here.
+#   /skel/tmp       root-owned 1777, for the variants started as root
+#   /skel/tmp-101   owned by uid 101, 0700, for the unprivileged variants
+# Mounting a tmpfs on /tmp makes any variant work with a read-only rootfs.
 ################################################################################
-FROM ${ALPINE_IMAGE} AS unpriv-skel
-RUN mkdir -p /skel/tmp && chown 101:101 /skel/tmp && chmod 0700 /skel/tmp
+FROM ${ALPINE_IMAGE} AS skel
+RUN mkdir -p /skel/tmp /skel/tmp-101 && chmod 1777 /skel/tmp && \
+    chown 101:101 /skel/tmp-101 && chmod 0700 /skel/tmp-101
 
 ################################################################################
 # Minimal /etc/passwd, /etc/group
@@ -445,14 +490,24 @@ FROM scratch AS nginx-user
 
 ARG NGINX_VERSION
 
-LABEL maintainer="James Dornan <james@catch22.com>" \
+ARG VCS_REF=""
+ARG BUILD_DATE=""
+
+LABEL org.opencontainers.image.authors="James Dornan <james@catch22.com>" \
+      org.opencontainers.image.title="nginx-micro" \
+      org.opencontainers.image.description="Statically linked nginx in a FROM scratch image" \
       org.opencontainers.image.source="https://github.com/johnnyjoy/nginx-micro" \
-      org.opencontainers.image.version="${NGINX_VERSION}"
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${NGINX_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.base.name="scratch"
 
 COPY --from=build-deps /nginx.passwd /etc/passwd
 COPY --from=build-deps /nginx.group /etc/group
 
 COPY conf /conf
+COPY --from=skel /skel/tmp /tmp
 
 EXPOSE 80
 # nginx treats SIGQUIT as graceful shutdown (drain in-flight connections);
@@ -522,9 +577,18 @@ FROM scratch AS nginx-user-unprivileged
 
 ARG NGINX_VERSION
 
-LABEL maintainer="James Dornan <james@catch22.com>" \
+ARG VCS_REF=""
+ARG BUILD_DATE=""
+
+LABEL org.opencontainers.image.authors="James Dornan <james@catch22.com>" \
+      org.opencontainers.image.title="nginx-micro" \
+      org.opencontainers.image.description="Statically linked nginx in a FROM scratch image" \
       org.opencontainers.image.source="https://github.com/johnnyjoy/nginx-micro" \
-      org.opencontainers.image.version="${NGINX_VERSION}"
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${NGINX_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.base.name="scratch"
 
 COPY --from=build-deps /nginx.passwd /etc/passwd
 COPY --from=build-deps /nginx.group /etc/group
@@ -535,7 +599,7 @@ COPY conf /conf
 COPY conf-unprivileged/nginx.conf /conf/nginx.conf
 
 # The only writable directory in the image, owned by uid 101.
-COPY --from=unpriv-skel --chown=101:101 /skel/tmp /tmp
+COPY --from=skel --chown=101:101 /skel/tmp-101 /tmp
 
 # 8080/tcp for HTTP/1.1 + HTTP/2; non-root cannot bind ports < 1024.
 EXPOSE 8080
