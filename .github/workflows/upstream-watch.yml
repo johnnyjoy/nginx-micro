@@ -1,6 +1,6 @@
 name: Upstream release watch
 
-# Daily check for new nginx mainline / OpenSSL patch releases. Verifies any new
+# Daily check for new nginx stable / OpenSSL patch releases. Verifies any new
 # tarball against the vendored keys in keys/ and opens (or updates) an issue.
 # Builds nothing; never changes the repo.
 
@@ -30,9 +30,13 @@ jobs:
           openssl_fpr="$(sed -n 's/^ARG OPENSSL_GPG_FINGERPRINT="\(.*\)"/\1/p' Dockerfile)"
           nginx_fprs="$(sed -n 's/^ARG NGINX_GPG_FINGERPRINTS="\(.*\)"/\1/p' Dockerfile)"
 
-          # nginx mainline: newest entry in the official changelog.
-          latest_nginx="$(curl -fsSL https://nginx.org/en/CHANGES \
-            | sed -n 's/^Changes with nginx \([0-9.]*\).*/\1/p' | head -1)"
+          # nginx stable: newest release with an even minor version (nginx's
+          # stable branches are even, mainline is odd). A new stable series
+          # (e.g. 1.32.0) is picked up automatically.
+          latest_nginx="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              'https://api.github.com/repos/nginx/nginx/releases?per_page=100' \
+            | jq -r '.[] | select(.prerelease | not) | .tag_name' \
+            | sed -n 's/^release-\([0-9]*\.[0-9]*[02468]\.[0-9]*\)$/\1/p' | sort -V | tail -1)"
 
           # OpenSSL: newest stable patch in the pinned major.minor series, plus
           # the newest stable release overall (a new series is reported, never

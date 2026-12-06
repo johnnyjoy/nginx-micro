@@ -3,13 +3,13 @@ name: Release (build, verify, sign & push on tag)
 on:
   push:
     tags:
-      - "v*.*.*"     # Only runs on version tags like v1.31.8
+      - "v*.*.*"     # Only runs on version tags like v1.30.8
   # Re-run a release for an existing tag (e.g. after a registry outage) without
   # moving the tag. Every step is idempotent: tags are simply rewritten.
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to (re)publish, e.g. v1.31.8"
+        description: "Existing release tag to (re)publish, e.g. v1.30.8"
         required: true
 
 permissions:
@@ -198,7 +198,7 @@ jobs:
           for f in digests/*; do
             target="$(basename "$f")"
             variant="${target#nginx-}"
-            # The versioned Hub-style tag, e.g. tigersmile/nginx-micro:1.31.8-ssl
+            # The versioned Hub-style tag, e.g. tigersmile/nginx-micro:1.30.8-ssl
             name="$(docker buildx bake --print "$target" 2>/dev/null \
               | jq -r --arg t "$target" '.target[$t].tags[0]')"
             docker pull -q --platform "$PLATFORM" "${GHCR_REPO}@$(cat "$f")"

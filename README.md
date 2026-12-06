@@ -25,20 +25,20 @@ UPX-compressed tags are not published for `s390x` or `riscv64` (UPX unavailable 
 
 ## Image tags
 
-Versioned tags use the NGINX release (e.g. `1.31.8`). Rolling aliases are also published: `latest`, `upx`, `gzip`, `ssl`, `ssl-unprivileged`, and corresponding `-upx` names.
+Versioned tags use the NGINX release (e.g. `1.30.8`). Images track the nginx **stable** branch (even minor versions) built against the newest OpenSSL release (currently 4.1.1). Rolling aliases are also published: `latest`, `upx`, `gzip`, `ssl`, `ssl-unprivileged`, and corresponding `-upx` names.
 
 | Tag | gzip | SSL/TLS | SSI | UPX | Platforms | Summary |
 | --- | :--: | :-----: | :-: | :-: | --------- | ------- |
-| `:1.31.8` / `:latest` | ❌ | ❌ | ❌ | ❌ | all | Smallest HTTP + FastCGI |
-| `:1.31.8-upx` / `:upx` | ❌ | ❌ | ❌ | ✅ | UPX platforms† | Same, smaller binary |
-| `:1.31.8-gzip` / `:gzip` | ✅ | ❌ | ❌ | ❌ | all | gzip content-encoding |
-| `:1.31.8-gzip-upx` / `:gzip-upx` | ✅ | ❌ | ❌ | ✅ | UPX platforms† | gzip, smaller binary |
-| `:1.31.8-ssi` / `:ssi` | ✅ | ❌ | ✅ | ❌ | all | gzip + Server Side Includes |
-| `:1.31.8-ssi-upx` / `:ssi-upx` | ✅ | ❌ | ✅ | ✅ | UPX platforms† | SSI, smaller binary |
-| `:1.31.8-ssl` / `:ssl` | ✅ | ✅ | ❌ | ❌ | all | TLS, HTTP/2 & HTTP/3 modules, proxy, auth_request |
-| `:1.31.8-ssl-upx` / `:ssl-upx` | ✅ | ✅ | ❌ | ✅ | UPX platforms† | Same, smaller binary |
-| `:1.31.8-ssl-unprivileged` / `:ssl-unprivileged` | ✅ | ✅ | ❌ | ❌ | all | Rootless `-ssl` (UID 101, ports 8080/8443) |
-| `:1.31.8-ssl-unprivileged-upx` / `:ssl-unprivileged-upx` | ✅ | ✅ | ❌ | ✅ | UPX platforms† | Rootless, smaller binary |
+| `:1.30.8` / `:latest` | ❌ | ❌ | ❌ | ❌ | all | Smallest HTTP + FastCGI |
+| `:1.30.8-upx` / `:upx` | ❌ | ❌ | ❌ | ✅ | UPX platforms† | Same, smaller binary |
+| `:1.30.8-gzip` / `:gzip` | ✅ | ❌ | ❌ | ❌ | all | gzip content-encoding |
+| `:1.30.8-gzip-upx` / `:gzip-upx` | ✅ | ❌ | ❌ | ✅ | UPX platforms† | gzip, smaller binary |
+| `:1.30.8-ssi` / `:ssi` | ✅ | ❌ | ✅ | ❌ | all | gzip + Server Side Includes |
+| `:1.30.8-ssi-upx` / `:ssi-upx` | ✅ | ❌ | ✅ | ✅ | UPX platforms† | SSI, smaller binary |
+| `:1.30.8-ssl` / `:ssl` | ✅ | ✅ | ❌ | ❌ | all | TLS, HTTP/2 & HTTP/3 modules, proxy, auth_request |
+| `:1.30.8-ssl-upx` / `:ssl-upx` | ✅ | ✅ | ❌ | ✅ | UPX platforms† | Same, smaller binary |
+| `:1.30.8-ssl-unprivileged` / `:ssl-unprivileged` | ✅ | ✅ | ❌ | ❌ | all | Rootless `-ssl` (UID 101, ports 8080/8443) |
+| `:1.30.8-ssl-unprivileged-upx` / `:ssl-unprivileged-upx` | ✅ | ✅ | ❌ | ✅ | UPX platforms† | Rootless, smaller binary |
 
 † UPX platforms: `amd64`, `arm64`, `arm/v7`, `arm/v6`, `386`, `ppc64le`.
 
@@ -50,7 +50,7 @@ Versioned tags use the NGINX release (e.g. `1.31.8`). Rolling aliases are also p
 
 ## Size comparison
 
-Compressed pull sizes from Docker Hub for the **1.31.8** release (1 KB = 1,024 bytes):
+Compressed pull sizes from Docker Hub, last measured for the **1.31.8** (mainline) release; 1.30.8 sizes are expected to be similar (1 KB = 1,024 bytes):
 
 | Platform | Official `nginx:1.31.8` | `nginx-micro:1.31.8-upx` | `nginx-micro:1.31.8` |
 | -------- | :-------------------: | :----------------------: | :------------------: |
@@ -276,11 +276,11 @@ If any of these matter, use the plain tags; they are the same build without comp
 Starting with the first release after 1.31.8, every published image is signed with [cosign](https://github.com/sigstore/cosign) (keyless, through GitHub Actions OIDC) and carries a GitHub build-provenance attestation tying it to this repository and commit:
 
 ```sh
-cosign verify tigersmile/nginx-micro:1.31.8 \
+cosign verify tigersmile/nginx-micro:1.30.8 \
   --certificate-identity-regexp '^https://github.com/johnnyjoy/nginx-micro/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
-gh attestation verify oci://ghcr.io/johnnyjoy/nginx-micro:1.31.8 --repo johnnyjoy/nginx-micro
+gh attestation verify oci://ghcr.io/johnnyjoy/nginx-micro:1.30.8 --repo johnnyjoy/nginx-micro
 ```
 
 The source tarballs themselves are SHA-256 pinned and GPG-verified against the keys in [keys/](./keys/README.md) during the build.

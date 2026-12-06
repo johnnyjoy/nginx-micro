@@ -83,7 +83,7 @@ docker run --rm -p 8443:443 -p 8443:443/udp \
   -v $(pwd)/nginx.crt:/conf/nginx.crt:ro \
   -v $(pwd)/nginx.key:/conf/nginx.key:ro \
   -v $(pwd)/www:/www:ro \
-  tigersmile/nginx-micro:1.31.8-ssl-upx
+  tigersmile/nginx-micro:1.30.8-ssl-upx
 ```
 
 * The container listens on 443/tcp and 443/udp (HTTP/3), published as 8443 on your host. To test HTTP/3 through a different host port, set the `Alt-Svc` port to the host port.

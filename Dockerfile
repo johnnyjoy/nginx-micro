@@ -4,8 +4,8 @@
 # GLOBAL BUILD ARGS
 ################################################################################
 
-ARG NGINX_VERSION=1.31.8
-ARG OPENSSL_VERSION=4.0.3
+ARG NGINX_VERSION=1.30.8
+ARG OPENSSL_VERSION=4.1.1
 
 # Build-stage base, pinned by multi-arch index digest so builds are
 # reproducible. musl, zlib and PCRE2 from this image are statically linked into
@@ -37,8 +37,8 @@ COPY keys/ /tmp/keys/
 # OpenSSL: pin the SHA-256 AND verify the detached PGP signature against the
 # vendored OpenSSL release key. Update OPENSSL_CHECKSUM whenever OPENSSL_VERSION
 # changes (download the signed asset, verify, then `sha256sum`). The checksum
-# below is for OpenSSL 4.0.3.
-ARG OPENSSL_CHECKSUM="325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9"
+# below is for OpenSSL 4.1.1.
+ARG OPENSSL_CHECKSUM="cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 ARG OPENSSL_GPG_FINGERPRINT="B146647E45A7B33947AB226B2A2C87D161692D40"
 RUN set -eux; \
     wget -O openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"; \
@@ -65,8 +65,8 @@ ARG NGINX_GPG_FINGERPRINTS="43387825DDB1BB97EC36BA5D007C8D7C15D87369 8540A6F1883
 # Pinned tarball SHA-256 for byte-for-byte reproducibility. MUST be updated
 # whenever NGINX_VERSION changes: download the signed release asset, verify its
 # PGP signature, then record `sha256sum nginx-<version>.tar.gz`. The value below
-# is for nginx 1.31.8. Set to "" to disable the checksum gate (not recommended).
-ARG NGINX_CHECKSUM="0652b760b3b772d2ec17b47c2fc15d9a95e6fe35cd5b877eadc1a62d9bc75af1"
+# is for nginx 1.30.8. Set to "" to disable the checksum gate (not recommended).
+ARG NGINX_CHECKSUM="f867314ada32e717b949930859656c48a72dc6657aec598db58af2f98a40e1c1"
 
 # nginx: download the official signed release ASSETS from the nginx GitHub
 # releases (NOT the /archive/ auto-generated tarballs, which have no .asc and
@@ -134,6 +134,12 @@ ENV TARGETPLATFORM=${TARGETPLATFORM}
 # `no-deprecated` compiles out -> "unknown type name 'MD5_CTX'". Disabling asm on
 # riscv64 skips that broken glue (riscv64 is emulated/slow anyway, so the asm
 # optimization is irrelevant there). All other arches keep asm enabled.
+#
+# `--api=4.0` (rather than `no-deprecated`): OpenSSL 4.1 deprecates
+# X509_check_host(), which nginx stable still calls for proxy_ssl_verify, so
+# `no-deprecated` breaks the nginx build. --api=4.0 keeps only the 4.1-era
+# deprecations; everything deprecated in 4.0 and earlier stays compiled out.
+# Revisit when nginx stops calling X509_check_host().
 RUN EXTRA_CONF=""; \
     case "$TARGETPLATFORM" in \
       "linux/amd64")   CONF=linux-x86_64 ;;  \
@@ -182,7 +188,7 @@ RUN EXTRA_CONF=""; \
         no-async \
         no-filenames \
         no-docs \
-        no-deprecated \
+        --api=4.0 \
         no-apps \
         no-dtls \
         no-srtp \

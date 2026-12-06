@@ -3,7 +3,7 @@
 # No registry cache is configured here: CI sets its own cache per workflow.
 
 variable "NGINX_VERSION" {
-  default = "1.31.8"
+  default = "1.30.8"
 }
 
 # Commit and timestamp stamped into the OCI labels (CI sets these).
